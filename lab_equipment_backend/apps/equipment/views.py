@@ -18,6 +18,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from django.conf import settings
+from django.db import IntegrityError
 from django.db.models import Q
 from django.http import HttpResponse
 from django.utils.dateparse import parse_date
@@ -51,6 +52,21 @@ def _get_equipment_or_404(pk) -> Equipment:
 
 def _truthy(value: str) -> bool:
     return (value or "").strip().lower() in ("1", "true", "yes")
+
+
+def _next_equipment_no() -> str:
+    """生成下一个设备编号：EQ-0001、EQ-0002...
+
+    扫描已有 EQ-xxxx 编号取最大序号，删除的设备也参与计算，避免编号复用。
+    """
+    max_no = 0
+    for no in Equipment.objects.filter(
+        equipment_no__startswith="EQ-"
+    ).values_list("equipment_no", flat=True):
+        suffix = no[3:]
+        if suffix.isdigit():
+            max_no = max(max_no, int(suffix))
+    return f"EQ-{max_no + 1:04d}"
 
 
 def _parse_excel_date(value):
@@ -174,14 +190,31 @@ def admin_equipment_detail(request, pk):
 @permission_classes([IsAdmin])
 @log_operation(module=OperationModule.EQUIPMENT_MANAGEMENT, action="新增设备")
 def equipment_add(request):
-    """4.1 equipmentNo 全局唯一，重复返回 2004"""
+    """4.1 新增设备：编号留空时自动生成，填写时仍校验全局唯一"""
     ser = EquipmentAddSerializer(data=request.data)
     ser.is_valid(raise_exception=True)
+    data = dict(ser.validated_data)
+    provided_no = (data.pop("equipment_no", "") or "").strip()
 
-    if Equipment.objects.filter(equipment_no=ser.validated_data["equipment_no"]).exists():
-        raise BizException("设备编号已存在", code=BizErrorCode.EQUIPMENT_NO_EXISTS)
+    if provided_no:
+        if len(provided_no) < 3:
+            raise BizException("设备编号至少 3 个字符")
+        if Equipment.objects.filter(equipment_no=provided_no).exists():
+            raise BizException("设备编号已存在", code=BizErrorCode.EQUIPMENT_NO_EXISTS)
 
-    equipment = Equipment.objects.create(**ser.validated_data)
+    for attempt in range(3):
+        data["equipment_no"] = provided_no or _next_equipment_no()
+        try:
+            equipment = Equipment.objects.create(**data)
+            break
+        except IntegrityError:
+            if provided_no:
+                raise BizException("设备编号已存在", code=BizErrorCode.EQUIPMENT_NO_EXISTS)
+            if attempt == 2:
+                raise BizException("设备编号生成失败，请重试")
+    else:
+        raise BizException("设备编号生成失败，请重试")
+
     return Result.to_response(Result.success(EquipmentAdminSerializer(equipment).data))
 
 
@@ -252,19 +285,9 @@ def equipment_import(request):
     success_count = 0
     fail_list = []
     for row in rows:
-        eq_no = str(row.get("设备编号", "") or row.get("equipmentNo", "") or "").strip()
         name = str(row.get("设备名称", "") or row.get("name", "") or "").strip()
-
-        if not eq_no:
-            fail_list.append({"row": row.get("__row__"), "reason": "设备编号不能为空"})
-            continue
         if not name:
-            fail_list.append({"row": row.get("__row__"), "equipmentNo": eq_no,
-                              "reason": "设备名称不能为空"})
-            continue
-        if Equipment.objects.filter(equipment_no=eq_no).exists():
-            fail_list.append({"row": row.get("__row__"), "equipmentNo": eq_no, "name": name,
-                              "reason": "设备编号已存在"})
+            fail_list.append({"row": row.get("__row__"), "reason": "设备名称不能为空"})
             continue
 
         buy_date_raw = row.get("购置日期")
@@ -272,7 +295,7 @@ def equipment_import(request):
             buy_date_raw = row.get("buyDate") or row.get("buy_date")
         buy_date, date_error = _parse_excel_date(buy_date_raw)
         if date_error:
-            fail_list.append({"row": row.get("__row__"), "equipmentNo": eq_no, "name": name,
+            fail_list.append({"row": row.get("__row__"), "name": name,
                               "reason": date_error})
             continue
 
@@ -281,26 +304,52 @@ def equipment_import(request):
             price_raw = row.get("price")
         price, price_error = _parse_excel_price(price_raw)
         if price_error:
-            fail_list.append({"row": row.get("__row__"), "equipmentNo": eq_no, "name": name,
+            fail_list.append({"row": row.get("__row__"), "name": name,
                               "reason": price_error})
             continue
 
-        try:
-            Equipment.objects.create(
-                equipment_no=eq_no,
-                name=name,
-                model=str(row.get("型号", "") or row.get("model", "") or "").strip(),
-                spec=str(row.get("规格", "") or row.get("spec", "") or "").strip(),
-                buy_date=buy_date,
-                price=price,
-                location=str(row.get("存放位置", "") or row.get("location", "") or "").strip(),
-                remark=str(row.get("备注", "") or row.get("remark", "") or "").strip(),
-                status=EquipmentStatus.IDLE,
-            )
-            success_count += 1
-        except Exception as exc:
-            fail_list.append({"row": row.get("__row__"), "equipmentNo": eq_no, "name": name,
-                              "reason": str(exc)})
+        # 编号列可留空；留空时按 EQ-0001、EQ-0002... 自动生成
+        eq_no = str(row.get("设备编号", "") or row.get("equipmentNo", "") or "").strip()
+        if eq_no:
+            if len(eq_no) > 50:
+                fail_list.append({"row": row.get("__row__"), "equipmentNo": eq_no,
+                                  "name": name, "reason": "设备编号不能超过 50 个字符"})
+                continue
+            if Equipment.objects.filter(equipment_no=eq_no).exists():
+                fail_list.append({"row": row.get("__row__"), "equipmentNo": eq_no,
+                                  "name": name, "reason": "设备编号已存在"})
+                continue
+
+        for attempt in range(3):
+            final_no = eq_no or _next_equipment_no()
+            try:
+                Equipment.objects.create(
+                    equipment_no=final_no,
+                    name=name,
+                    model=str(row.get("型号", "") or row.get("model", "") or "").strip(),
+                    spec=str(row.get("规格", "") or row.get("spec", "") or "").strip(),
+                    buy_date=buy_date,
+                    price=price,
+                    location=str(row.get("存放位置", "") or row.get("location", "") or "").strip(),
+                    remark=str(row.get("备注", "") or row.get("remark", "") or "").strip(),
+                    status=EquipmentStatus.IDLE,
+                )
+                success_count += 1
+                break
+            except IntegrityError:
+                # 手工编号重复，或自动编号在并发时撞号
+                if eq_no:
+                    fail_list.append({"row": row.get("__row__"), "equipmentNo": eq_no,
+                                      "name": name, "reason": "设备编号已存在"})
+                    break
+                if attempt == 2:
+                    fail_list.append({"row": row.get("__row__"), "name": name,
+                                      "reason": "设备编号生成失败，请重试"})
+                    break
+            except Exception as exc:
+                fail_list.append({"row": row.get("__row__"), "equipmentNo": final_no,
+                                  "name": name, "reason": str(exc)})
+                break
 
     return Result.to_response(Result.success({
         "total": len(rows),

@@ -25,7 +25,9 @@ class BlankableDateField(serializers.DateField):
 class EquipmentAddSerializer(serializers.ModelSerializer):
     """4.1 管理员新增设备"""
 
-    equipmentNo = serializers.CharField(source="equipment_no", min_length=3, max_length=30)
+    # 设备编号可留空，由后端按 EQ-0001、EQ-0002... 自动生成
+    equipmentNo = serializers.CharField(source="equipment_no", required=False,
+                                       allow_blank=True, default="", max_length=30)
     name = serializers.CharField(min_length=2, max_length=50)
     model = serializers.CharField(max_length=50, required=False, allow_blank=True, default="")
     spec = serializers.CharField(max_length=200, required=False, allow_blank=True, default="")

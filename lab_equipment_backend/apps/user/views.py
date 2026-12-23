@@ -344,11 +344,22 @@ def admin_user_import(request):
     success_count = 0
     fail_list = []
     for row in rows:
-        user_no = str(row.get("学号/工号", "") or row.get("userNo", "") or "").strip()
+        # 表头兼容多种常见写法，避免“所属院系/学院”等列被忽略
+        user_no = str(
+            row.get("学号/工号", "") or row.get("学号", "") or row.get("工号", "")
+            or row.get("userNo", "") or ""
+        ).strip()
         name = str(row.get("姓名", "") or row.get("name", "") or "").strip()
         password = str(row.get("密码", "") or row.get("password", "") or "").strip()
-        contact = str(row.get("联系方式", "") or row.get("contact", "") or "").strip()
-        department = str(row.get("院系", "") or row.get("department", "") or "").strip()
+        contact = str(
+            row.get("联系方式", "") or row.get("联系电话", "") or row.get("手机号", "")
+            or row.get("contact", "") or ""
+        ).strip()
+        department = str(
+            row.get("院系", "") or row.get("所属院系", "") or row.get("院系/部门", "")
+            or row.get("学院", "") or row.get("系别", "") or row.get("部门", "")
+            or row.get("department", "") or ""
+        ).strip()
 
         if not user_no:
             fail_list.append({"row": row.get("__row__"), "reason": "学号/工号不能为空"})
